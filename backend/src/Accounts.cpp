@@ -7,6 +7,7 @@
 #include <openssl/sha.h>
 
 #include <algorithm>
+#include <charconv>
 #include <array>
 #include <memory>
 #include <stdexcept>
@@ -224,33 +225,10 @@ Accounts::Accounts(Database& database) : database_(database) {
         );
         CREATE INDEX IF NOT EXISTS account_sessions_expiry ON account_sessions(expires_at);
         CREATE INDEX IF NOT EXISTS account_sessions_user ON account_sessions(user_id);
-        CREATE TABLE IF NOT EXISTS recruitment_posts (
-            id TEXT PRIMARY KEY NOT NULL,
-            author_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-            type TEXT NOT NULL CHECK(type IN ('team', 'member')),
-            competition TEXT NOT NULL,
-            title TEXT NOT NULL,
-            introduction TEXT NOT NULL,
-            expectation TEXT NOT NULL,
-            contact_allowed INTEGER NOT NULL CHECK(contact_allowed IN (0, 1)),
-            status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'approved', 'rejected')),
-            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-        );
-        CREATE INDEX IF NOT EXISTS recruitment_posts_author ON recruitment_posts(author_id);
-        CREATE INDEX IF NOT EXISTS recruitment_posts_status ON recruitment_posts(status);
-        CREATE TABLE IF NOT EXISTS recruitment_competitions (
-            name TEXT PRIMARY KEY NOT NULL
-        );
-        INSERT OR IGNORE INTO recruitment_competitions (name) VALUES ('数学建模（国赛）');
-        CREATE TRIGGER IF NOT EXISTS approve_recruitment_competition
-        AFTER UPDATE OF status ON recruitment_posts
-        WHEN NEW.status = 'approved'
-        BEGIN
-            INSERT OR IGNORE INTO recruitment_competitions (name) VALUES (NEW.competition);
-        END;
     )sql")) {
         throw std::runtime_error("Could not initialize account tables");
     }
+    initializeRecruitment();
 }
 
 void Accounts::registerRoutes(httplib::Server& server) {
@@ -403,176 +381,514 @@ bool Accounts::requireAdmin(const httplib::Request& request, httplib::Response& 
 }
 
 namespace {
-bool readText(json_object* body, const char* key, size_t limit, std::string& text) {
+class Transaction {
+public:
+    explicit Transaction(Database& database) : database_(database) {
+        execute("BEGIN IMMEDIATE");
+    }
+    ~Transaction() {
+        if (!committed_) database_.execute("ROLLBACK");
+    }
+    void execute(const std::string& sql) {
+        if (!database_.execute(sql)) throw std::runtime_error("Recruitment schema update failed");
+    }
+    void commit() {
+        execute("COMMIT");
+        committed_ = true;
+    }
+private:
+    Database& database_;
+    bool committed_ = false;
+};
+
+bool schemaContains(Database& database, const std::string& table, const std::string& text) {
+    Statement schema(database, "SELECT instr(sql, ?) FROM sqlite_master WHERE type = 'table' AND name = ?");
+    schema.bind(1, text);
+    schema.bind(2, table);
+    return schema.step() == SQLITE_ROW && schema.integer(0) != 0;
+}
+
+bool readText(json_object* body, const char* key, size_t limit, std::string& text, bool optional = false) {
     json_object* value = nullptr;
-    if (!json_object_object_get_ex(body, key, &value) ||
-        !json_object_is_type(value, json_type_string)) {
+    if (!json_object_object_get_ex(body, key, &value) || !json_object_is_type(value, json_type_string)) {
         return false;
     }
     text.assign(json_object_get_string(value), json_object_get_string_len(value));
-    return text.size() <= limit && text.find('\0') == std::string::npos &&
-           text.find_first_not_of(" \t\r\n\f\v") != std::string::npos;
+    if (text.size() > limit || text.find('\0') != std::string::npos) return false;
+    const auto start = text.find_first_not_of(" \t\r\n\f\v");
+    if (start == std::string::npos) {
+        text.clear();
+        return optional;
+    }
+    text = text.substr(start, text.find_last_not_of(" \t\r\n\f\v") - start + 1);
+    return true;
 }
 
 void addText(json_object* body, const char* key, const std::string& text) {
     json_object_object_add(body, key, json_object_new_string_len(text.data(), text.size()));
 }
+
+using RowWriter = void (*)(Statement&, json_object*);
+Json rows(Statement& query, RowWriter write) {
+    Json body(json_object_new_array(), json_object_put);
+    int result;
+    while ((result = query.step()) == SQLITE_ROW) {
+        auto* row = json_object_new_object();
+        json_object_array_add(body.get(), row);
+        write(query, row);
+    }
+    if (result != SQLITE_DONE) throw std::runtime_error("Could not read recruitment records");
+    return body;
+}
+
+void sendChange(Database& database, httplib::Response& response, int missing = 404,
+                const char* code = "recruitment_post_not_found") {
+    if (sqlite3_changes(database.handle()) == 0) error(response, missing, code);
+    else response.status = 204;
+}
+
+const std::string postColumns = R"sql(
+    SELECT p.id, p.type, p.competition, p.title, p.introduction, p.expectation,
+           p.contact_allowed, p.status, p.created_at, c.id,
+           COALESCE(NULLIF(profile.nickname, ''), u.username), p.author_id
+    FROM recruitment_posts p
+    JOIN users u ON u.id = p.author_id
+    LEFT JOIN account_profiles profile ON profile.user_id = u.id
+    LEFT JOIN recruitment_competitions c ON c.name = p.competition
+)sql";
+
+void writePost(Statement& query, json_object* post) {
+    addText(post, "id", query.string(0));
+    addText(post, "type", query.string(1));
+    addText(post, "competition", query.string(2));
+    addText(post, "title", query.string(3));
+    addText(post, "introduction", query.string(4));
+    addText(post, "expectation", query.string(5));
+    json_object_object_add(post, "contact_allowed", json_object_new_boolean(query.integer(6) != 0));
+    addText(post, "status", query.string(7));
+    addText(post, "created_at", query.string(8));
+    json_object_object_add(post, "competition_id",
+                           query.integer(9) ? json_object_new_int64(query.integer(9)) : nullptr);
+    addText(post, "author", query.string(10));
+    json_object_object_add(post, "author_id", json_object_new_int64(query.integer(11)));
+}
+
+void sendPosts(Database& database, const std::string& filter, sqlite3_int64 value,
+               httplib::Response& response) {
+    const auto sql = postColumns + filter + " ORDER BY p.created_at DESC, p.id DESC";
+    Statement query(database, sql.c_str());
+    if (value != 0) query.bind(1, value);
+    const auto result = rows(query, writePost);
+    send(response, 200, result.get());
+}
+
+void sendProfile(Database& database, sqlite3_int64 userId, httplib::Response& response) {
+    Statement query(database, R"sql(
+        SELECT u.username, COALESCE(NULLIF(p.nickname, ''), u.username), COALESCE(p.bio, ''),
+               EXISTS(SELECT 1 FROM account_admins a WHERE a.user_id = u.id)
+        FROM users u LEFT JOIN account_profiles p ON p.user_id = u.id WHERE u.id = ?
+    )sql");
+    query.bind(1, userId);
+    if (query.step() != SQLITE_ROW) throw std::runtime_error("Account profile unavailable");
+    Json result(json_object_new_object(), json_object_put);
+    json_object_object_add(result.get(), "id", json_object_new_int64(userId));
+    addText(result.get(), "username", query.string(0));
+    addText(result.get(), "nickname", query.string(1));
+    addText(result.get(), "bio", query.string(2));
+    addText(result.get(), "role", query.integer(3) ? "admin" : "user");
+    send(response, 200, result.get());
+}
+
+struct PostFields {
+    std::string type, title, introduction, expectation;
+    bool contactAllowed;
+};
+
+bool readPostFields(json_object* body, PostFields& fields) {
+    json_object* contact = nullptr;
+    if (!body || !readText(body, "type", 6, fields.type) ||
+        (fields.type != "team" && fields.type != "member") ||
+        !readText(body, "title", 400, fields.title) ||
+        !readText(body, "introduction", 12000, fields.introduction) ||
+        !readText(body, "expectation", 12000, fields.expectation) ||
+        !json_object_object_get_ex(body, "contact_allowed", &contact) ||
+        !json_object_is_type(contact, json_type_boolean)) {
+        return false;
+    }
+    fields.contactAllowed = json_object_get_boolean(contact) != 0;
+    return true;
+}
+
+void bindPostFields(Statement& query, const PostFields& fields) {
+    query.bind(1, fields.type);
+    query.bind(2, fields.title);
+    query.bind(3, fields.introduction);
+    query.bind(4, fields.expectation);
+    query.bind(5, fields.contactAllowed ? 1 : 0);
+}
+
+bool readReview(const httplib::Request& request, std::string& status) {
+    const auto body = readJsonObject(request, 4096);
+    return body && readText(body.get(), "status", 8, status) &&
+           (status == "approved" || status == "rejected");
+}
+}
+
+void Accounts::initializeRecruitment() {
+    Transaction migration(database_);
+    const bool oldPosts = schemaContains(database_, "recruitment_posts", "CREATE TABLE") &&
+                          !schemaContains(database_, "recruitment_posts", "'withdrawn'");
+    const bool oldCompetitions = schemaContains(database_, "recruitment_competitions", "CREATE TABLE") &&
+                                 !schemaContains(database_, "recruitment_competitions", "id INTEGER");
+    migration.execute("DROP TRIGGER IF EXISTS approve_recruitment_competition");
+    if (oldPosts) migration.execute("ALTER TABLE recruitment_posts RENAME TO recruitment_posts_legacy");
+    if (oldCompetitions) {
+        migration.execute("ALTER TABLE recruitment_competitions RENAME TO recruitment_competitions_legacy");
+    }
+    migration.execute(R"sql(
+        CREATE TABLE IF NOT EXISTS recruitment_posts (
+            id TEXT PRIMARY KEY NOT NULL,
+            author_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            type TEXT NOT NULL CHECK(type IN ('team', 'member')),
+            competition TEXT NOT NULL,
+            title TEXT NOT NULL,
+            introduction TEXT NOT NULL,
+            expectation TEXT NOT NULL,
+            contact_allowed INTEGER NOT NULL CHECK(contact_allowed IN (0, 1)),
+            status TEXT NOT NULL DEFAULT 'pending'
+                CHECK(status IN ('pending', 'approved', 'rejected', 'withdrawn', 'deleted')),
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+        );
+        CREATE TABLE IF NOT EXISTS recruitment_competitions (
+            id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL UNIQUE
+        );
+        CREATE TABLE IF NOT EXISTS competition_requests (
+            id TEXT PRIMARY KEY NOT NULL,
+            author_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'approved', 'rejected')),
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS pending_competition_request ON competition_requests(name)
+            WHERE status = 'pending';
+        CREATE TABLE IF NOT EXISTS account_profiles (
+            user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+            nickname TEXT NOT NULL, bio TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS recruitment_contacts (
+            id TEXT PRIMARY KEY NOT NULL,
+            post_id TEXT NOT NULL REFERENCES recruitment_posts(id) ON DELETE CASCADE,
+            sender_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            content TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+        );
+        CREATE INDEX IF NOT EXISTS recruitment_contacts_post ON recruitment_contacts(post_id);
+    )sql");
+    if (oldCompetitions) migration.execute(R"sql(
+        INSERT INTO recruitment_competitions (id, name)
+            SELECT rowid, name FROM recruitment_competitions_legacy;
+        DROP TABLE recruitment_competitions_legacy;
+    )sql");
+    migration.execute("INSERT OR IGNORE INTO recruitment_competitions (name) VALUES ('数学建模（国赛）')");
+    if (oldPosts) migration.execute(R"sql(
+        INSERT INTO recruitment_posts
+        SELECT id, author_id, type, competition, title, introduction, expectation, contact_allowed,
+               CASE WHEN position = 1 THEN status ELSE 'withdrawn' END, created_at
+        FROM (
+            SELECT *, ROW_NUMBER() OVER (
+                PARTITION BY author_id, competition
+                ORDER BY (status = 'approved') DESC, created_at DESC, id DESC
+            ) AS position FROM recruitment_posts_legacy
+        );
+        INSERT OR IGNORE INTO recruitment_competitions (name)
+            SELECT DISTINCT competition FROM recruitment_posts_legacy WHERE status = 'approved';
+        INSERT OR IGNORE INTO competition_requests (id, author_id, name, created_at)
+            SELECT p.id, p.author_id, p.competition, p.created_at
+            FROM recruitment_posts p
+            WHERE p.status IN ('pending', 'rejected') AND NOT EXISTS (
+                SELECT 1 FROM recruitment_competitions c WHERE c.name = p.competition
+            ) ORDER BY p.created_at, p.id;
+        DROP TABLE recruitment_posts_legacy;
+    )sql");
+    migration.execute(R"sql(
+        CREATE UNIQUE INDEX IF NOT EXISTS active_post_per_competition
+            ON recruitment_posts(author_id, competition)
+            WHERE status IN ('pending', 'approved', 'rejected');
+        CREATE INDEX IF NOT EXISTS recruitment_posts_author ON recruitment_posts(author_id);
+        CREATE INDEX IF NOT EXISTS recruitment_posts_status ON recruitment_posts(status, competition);
+    )sql");
+    migration.commit();
 }
 
 void Accounts::registerRecruitmentRoutes(httplib::Server& server) {
     const auto withAccount = [this](auto handler, bool adminOnly = false) {
         return [this, handler, adminOnly](const httplib::Request& request, httplib::Response& response) {
             sqlite3_int64 userId;
-            if (!current(request, response, adminOnly, false, &userId)) {
-                return;
-            }
+            if (!current(request, response, adminOnly, false, &userId)) return;
             try {
+                std::lock_guard<std::mutex> lock(mutex_);
                 handler(userId, request, response);
             } catch (const std::exception&) {
                 error(response, 500, "recruitment_service_error");
             }
         };
     };
-    server.Get("/api/recruitment/posts", withAccount([this](auto userId, const auto&, auto& response) {
-        listPosts(userId, response);
+    server.Get("/api/me", withAccount([this](auto userId, const auto&, auto& response) {
+        sendProfile(database_, userId, response);
     }));
-    server.Post("/api/recruitment/posts", withAccount([this](auto userId, const auto& request, auto& response) {
-        createPost(userId, request, response);
-    }));
-    server.Delete(R"(/api/recruitment/posts/([0-9a-f]{32}))",
-                  withAccount([this](auto userId, const auto& request, auto& response) {
-        deletePost(userId, request.matches[1].str(), response);
-    }));
-    server.Get("/api/admin/recruitment/posts", withAccount([this](auto userId, const auto&, auto& response) {
-        listPosts(userId, response, true);
-    }, true));
-    server.Patch(R"(/api/admin/recruitment/posts/([0-9a-f]{32}))",
-                 withAccount([this](auto, const auto& request, auto& response) {
-        reviewPost(request, response);
-    }, true));
-}
-
-void Accounts::listPosts(sqlite3_int64 userId, httplib::Response& response, bool pendingOnly) {
-    Json body(json_object_new_object(), json_object_put);
-    auto* posts = json_object_new_array();
-    json_object_object_add(body.get(), "posts", posts);
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        Statement select(database_, R"sql(
-            SELECT id, type, competition, title, introduction, expectation, contact_allowed,
-                   status, created_at, author_id = ?
-            FROM recruitment_posts
-            WHERE (? = 1 AND status = 'pending')
-               OR (? = 0 AND (status = 'approved' OR author_id = ?))
-            ORDER BY created_at DESC, id DESC
+    server.Patch("/api/me", withAccount([this](auto userId, const auto& request, auto& response) {
+        auto body = readJsonObject(request, 15000);
+        std::string nickname, bio;
+        if (!body || !readText(body.get(), "nickname", 120, nickname) ||
+            !readText(body.get(), "bio", 2000, bio, true)) {
+            error(response, 400, "invalid_profile");
+            return;
+        }
+        Statement update(database_, R"sql(
+            INSERT INTO account_profiles(user_id, nickname, bio) VALUES (?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET nickname = excluded.nickname, bio = excluded.bio
         )sql");
-        select.bind(1, userId);
-        select.bind(2, pendingOnly ? 1 : 0);
-        select.bind(3, pendingOnly ? 1 : 0);
-        select.bind(4, userId);
-        int result;
-        while ((result = select.step()) == SQLITE_ROW) {
-            auto* post = json_object_new_object();
-            json_object_array_add(posts, post);
-            addText(post, "id", select.string(0));
-            addText(post, "type", select.string(1));
-            addText(post, "competition", select.string(2));
-            addText(post, "title", select.string(3));
-            addText(post, "introduction", select.string(4));
-            addText(post, "expectation", select.string(5));
-            json_object_object_add(post, "contactAllowed", json_object_new_boolean(select.integer(6) != 0));
-            addText(post, "status", select.string(7));
-            addText(post, "createdAt", select.string(8));
-            json_object_object_add(post, "mine", json_object_new_boolean(select.integer(9) != 0));
+        update.bind(1, userId);
+        update.bind(2, nickname);
+        update.bind(3, bio);
+        update.execute();
+        sendProfile(database_, userId, response);
+    }));
+    server.Get("/api/competitions", withAccount([this](auto, const auto&, auto& response) {
+        Statement query(database_, "SELECT id, name FROM recruitment_competitions ORDER BY id");
+        const auto result = rows(query, [](Statement& row, json_object* entry) {
+            json_object_object_add(entry, "id", json_object_new_int64(row.integer(0)));
+            addText(entry, "name", row.string(1));
+        });
+        send(response, 200, result.get());
+    }));
+    server.Get("/api/me/posts", withAccount([this](auto userId, const auto&, auto& response) {
+        sendPosts(database_, " WHERE p.author_id = ?", userId, response);
+    }));
+    server.Get("/api/posts", withAccount([this](auto, const auto& request, auto& response) {
+        const auto id = request.get_param_value("competition_id");
+        sqlite3_int64 competitionId = 0;
+        const auto parsed = std::from_chars(id.data(), id.data() + id.size(), competitionId);
+        if (parsed.ec != std::errc() || parsed.ptr != id.data() + id.size() || competitionId <= 0) {
+            error(response, 400, "invalid_competition");
+            return;
         }
-        if (result != SQLITE_DONE) {
-            throw std::runtime_error("Could not list recruitment posts");
+        sendPosts(database_, " WHERE p.status = 'approved' AND c.id = ?", competitionId, response);
+    }));
+    server.Post("/api/posts", withAccount([this](auto userId, const auto& request, auto& response) {
+        const auto body = readJsonObject(request, 40000);
+        PostFields fields{};
+        json_object* event = nullptr;
+        if (!readPostFields(body.get(), fields) ||
+            !json_object_object_get_ex(body.get(), "competition_id", &event) ||
+            !json_object_is_type(event, json_type_int) || json_object_get_int64(event) <= 0) {
+            error(response, 400, "invalid_recruitment_post");
+            return;
         }
-        if (!pendingOnly) {
-            auto* competitions = json_object_new_array();
-            json_object_object_add(body.get(), "competitions", competitions);
-            Statement selectCompetitions(database_, "SELECT name FROM recruitment_competitions ORDER BY rowid");
-            while ((result = selectCompetitions.step()) == SQLITE_ROW) {
-                const auto name = selectCompetitions.string(0);
-                json_object_array_add(competitions, json_object_new_string_len(name.data(), name.size()));
-            }
-            if (result != SQLITE_DONE) {
-                throw std::runtime_error("Could not list recruitment competitions");
-            }
-        }
-    }
-    send(response, 200, body.get());
-}
-
-void Accounts::createPost(sqlite3_int64 userId, const httplib::Request& request,
-                          httplib::Response& response) {
-    const auto body = readJsonObject(request, 40000);
-    std::string type, competition, title, introduction, expectation;
-    json_object* contact = nullptr;
-    if (!body || json_object_object_length(body.get()) != 6 ||
-        !readText(body.get(), "type", 6, type) || (type != "team" && type != "member") ||
-        !readText(body.get(), "competition", 400, competition) ||
-        !readText(body.get(), "title", 400, title) ||
-        !readText(body.get(), "introduction", 12000, introduction) ||
-        !readText(body.get(), "expectation", 12000, expectation) ||
-        !json_object_object_get_ex(body.get(), "contactAllowed", &contact) ||
-        !json_object_is_type(contact, json_type_boolean)) {
-        error(response, 400, "invalid_recruitment_post");
-        return;
-    }
-    const auto id = randomHex(16);
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
+        const auto id = randomHex(16);
         Statement insert(database_, R"sql(
-            INSERT INTO recruitment_posts
-                (id, author_id, type, competition, title, introduction, expectation, contact_allowed)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO recruitment_posts (type, title, introduction, expectation, contact_allowed,
+                                           id, author_id, competition)
+            SELECT ?, ?, ?, ?, ?, ?, ?, name FROM recruitment_competitions WHERE id = ?
+            ON CONFLICT(author_id, competition) WHERE status IN ('pending', 'approved', 'rejected')
+            DO NOTHING
+        )sql");
+        bindPostFields(insert, fields);
+        insert.bind(6, id);
+        insert.bind(7, userId);
+        insert.bind(8, json_object_get_int64(event));
+        insert.execute();
+        if (!sqlite3_changes(database_.handle())) {
+            Statement exists(database_, "SELECT 1 FROM recruitment_competitions WHERE id = ?");
+            exists.bind(1, json_object_get_int64(event));
+            if (exists.step() == SQLITE_ROW) error(response, 409, "competition_occupied");
+            else error(response, 400, "invalid_competition");
+            return;
+        }
+        Json result(json_object_new_object(), json_object_put);
+        addText(result.get(), "id", id);
+        addText(result.get(), "status", "pending");
+        send(response, 201, result.get());
+    }));
+    server.Patch(R"(/api/me/posts/([0-9a-f]{32}))",
+                 withAccount([this](auto userId, const auto& request, auto& response) {
+        const auto body = readJsonObject(request, 40000);
+        PostFields fields{};
+        if (!readPostFields(body.get(), fields)) {
+            error(response, 400, "invalid_recruitment_post");
+            return;
+        }
+        Statement update(database_, R"sql(
+            UPDATE recruitment_posts SET type = ?, title = ?, introduction = ?, expectation = ?,
+                   contact_allowed = ?, status = 'pending'
+            WHERE id = ? AND author_id = ? AND status = 'rejected'
+        )sql");
+        bindPostFields(update, fields);
+        update.bind(6, request.matches[1].str());
+        update.bind(7, userId);
+        update.execute();
+        sendChange(database_, response);
+    }));
+    const auto retire = [this](const std::string& status, auto userId, const auto& request, auto& response) {
+        Statement update(database_,
+            "UPDATE recruitment_posts SET status = ? WHERE id = ? AND author_id = ? AND status != 'deleted'");
+        update.bind(1, status);
+        update.bind(2, request.matches[1].str());
+        update.bind(3, userId);
+        update.execute();
+        sendChange(database_, response);
+    };
+    server.Delete(R"(/api/me/posts/([0-9a-f]{32}))",
+                  withAccount([retire](auto userId, const auto& request, auto& response) {
+        retire("deleted", userId, request, response);
+    }));
+    server.Post(R"(/api/me/posts/([0-9a-f]{32})/withdraw)",
+                withAccount([retire](auto userId, const auto& request, auto& response) {
+        retire("withdrawn", userId, request, response);
+    }));
+    server.Get("/api/admin/posts", withAccount([this](auto, const auto&, auto& response) {
+        sendPosts(database_, " WHERE p.status = 'pending'", 0, response);
+    }, true));
+    server.Patch(R"(/api/admin/posts/([0-9a-f]{32}))",
+                 withAccount([this](auto, const auto& request, auto& response) {
+        std::string status;
+        if (!readReview(request, status)) {
+            error(response, 400, "invalid_review_status");
+            return;
+        }
+        Statement update(database_, R"sql(
+            UPDATE recruitment_posts SET status = ?
+            WHERE id = ? AND status = 'pending' AND
+                  (? = 'rejected' OR EXISTS (
+                      SELECT 1 FROM recruitment_competitions c WHERE c.name = recruitment_posts.competition
+                  ))
+        )sql");
+        update.bind(1, status);
+        update.bind(2, request.matches[1].str());
+        update.bind(3, status);
+        update.execute();
+        sendChange(database_, response, 409, "post_not_reviewable");
+    }, true));
+
+    const auto listRequests = [this](sqlite3_int64 userId, httplib::Response& response) {
+        const std::string filter = userId ? " WHERE r.author_id = ?" : " WHERE r.status = 'pending'";
+        const auto sql = R"sql(
+            SELECT r.id, r.name, r.status, r.created_at,
+                   COALESCE(NULLIF(p.nickname, ''), u.username)
+            FROM competition_requests r JOIN users u ON u.id = r.author_id
+            LEFT JOIN account_profiles p ON p.user_id = u.id
+        )sql" + filter + " ORDER BY r.created_at DESC, r.id DESC";
+        Statement query(database_, sql.c_str());
+        if (userId) query.bind(1, userId);
+        const auto result = rows(query, [](Statement& row, json_object* entry) {
+            addText(entry, "id", row.string(0));
+            addText(entry, "name", row.string(1));
+            addText(entry, "status", row.string(2));
+            addText(entry, "created_at", row.string(3));
+            addText(entry, "author", row.string(4));
+        });
+        send(response, 200, result.get());
+    };
+    server.Get("/api/me/competition-requests", withAccount([listRequests](auto userId, const auto&, auto& response) {
+        listRequests(userId, response);
+    }));
+    server.Get("/api/admin/competition-requests", withAccount([listRequests](auto, const auto&, auto& response) {
+        listRequests(0, response);
+    }, true));
+    server.Post("/api/competition-requests", withAccount([this](auto userId, const auto& request, auto& response) {
+        const auto body = readJsonObject(request, 4096);
+        std::string name;
+        if (!body || !readText(body.get(), "name", 400, name)) {
+            error(response, 400, "invalid_competition");
+            return;
+        }
+        const auto id = randomHex(16);
+        Statement insert(database_, R"sql(
+            INSERT INTO competition_requests(id, author_id, name)
+            SELECT ?, ?, ? WHERE NOT EXISTS (SELECT 1 FROM recruitment_competitions WHERE name = ?)
+            ON CONFLICT(name) WHERE status = 'pending' DO NOTHING
         )sql");
         insert.bind(1, id);
         insert.bind(2, userId);
-        insert.bind(3, type);
-        insert.bind(4, competition);
-        insert.bind(5, title);
-        insert.bind(6, introduction);
-        insert.bind(7, expectation);
-        insert.bind(8, json_object_get_boolean(contact) ? 1 : 0);
+        insert.bind(3, name);
+        insert.bind(4, name);
         insert.execute();
-    }
-    Json result(json_object_new_object(), json_object_put);
-    addText(result.get(), "id", id);
-    addText(result.get(), "status", "pending");
-    send(response, 201, result.get());
-}
-
-void Accounts::deletePost(sqlite3_int64 userId, const std::string& postId, httplib::Response& response) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    Statement remove(database_, "DELETE FROM recruitment_posts WHERE id = ? AND author_id = ?");
-    remove.bind(1, postId);
-    remove.bind(2, userId);
-    remove.execute();
-    if (sqlite3_changes(database_.handle()) == 0) {
-        error(response, 404, "recruitment_post_not_found");
-        return;
-    }
-    response.status = 204;
-}
-
-void Accounts::reviewPost(const httplib::Request& request, httplib::Response& response) {
-    const auto body = readJsonObject(request, 4096);
-    std::string status;
-    if (!body || json_object_object_length(body.get()) != 1 ||
-        !readText(body.get(), "status", 8, status) || (status != "approved" && status != "rejected")) {
-        error(response, 400, "invalid_review_status");
-        return;
-    }
-    std::lock_guard<std::mutex> lock(mutex_);
-    Statement update(database_, "UPDATE recruitment_posts SET status = ? WHERE id = ?");
-    update.bind(1, status);
-    update.bind(2, request.matches[1].str());
-    update.execute();
-    if (sqlite3_changes(database_.handle()) == 0) {
-        error(response, 404, "recruitment_post_not_found");
-        return;
-    }
-    response.status = 204;
+        if (!sqlite3_changes(database_.handle())) {
+            error(response, 409, "competition_exists_or_pending");
+            return;
+        }
+        Json result(json_object_new_object(), json_object_put);
+        addText(result.get(), "id", id);
+        addText(result.get(), "status", "pending");
+        send(response, 201, result.get());
+    }));
+    server.Patch(R"(/api/admin/competition-requests/([0-9a-f]{32}))",
+                 withAccount([this](auto, const auto& request, auto& response) {
+        std::string status;
+        if (!readReview(request, status)) {
+            error(response, 400, "invalid_review_status");
+            return;
+        }
+        const auto id = request.matches[1].str();
+        Transaction review(database_);
+        Statement update(database_, "UPDATE competition_requests SET status = ? WHERE id = ? AND status = 'pending'");
+        update.bind(1, status);
+        update.bind(2, id);
+        update.execute();
+        if (!sqlite3_changes(database_.handle())) {
+            error(response, 409, "competition_not_reviewable");
+            return;
+        }
+        if (status == "approved") {
+            Statement insert(database_, R"sql(
+                INSERT OR IGNORE INTO recruitment_competitions(name)
+                SELECT name FROM competition_requests WHERE id = ?
+            )sql");
+            insert.bind(1, id);
+            insert.execute();
+        }
+        review.commit();
+        response.status = 204;
+    }, true));
+    server.Post(R"(/api/posts/([0-9a-f]{32})/contacts)",
+                withAccount([this](auto userId, const auto& request, auto& response) {
+        const auto body = readJsonObject(request, 14000);
+        std::string content;
+        if (!body || !readText(body.get(), "content", 4000, content)) {
+            error(response, 400, "invalid_contact_message");
+            return;
+        }
+        Statement insert(database_, R"sql(
+            INSERT INTO recruitment_contacts(id, sender_id, content, post_id)
+            SELECT ?, ?, ?, id FROM recruitment_posts
+            WHERE id = ? AND status = 'approved' AND contact_allowed = 1 AND author_id != ?
+        )sql");
+        insert.bind(1, randomHex(16));
+        insert.bind(2, userId);
+        insert.bind(3, content);
+        insert.bind(4, request.matches[1].str());
+        insert.bind(5, userId);
+        insert.execute();
+        sendChange(database_, response, 404, "contact_unavailable");
+    }));
+    server.Get("/api/me/contacts", withAccount([this](auto userId, const auto&, auto& response) {
+        Statement query(database_, R"sql(
+            SELECT m.id, COALESCE(NULLIF(profile.nickname, ''), u.username),
+                   p.title, m.content, m.created_at
+            FROM recruitment_contacts m JOIN recruitment_posts p ON p.id = m.post_id
+            JOIN users u ON u.id = m.sender_id
+            LEFT JOIN account_profiles profile ON profile.user_id = m.sender_id
+            WHERE p.author_id = ? ORDER BY m.created_at DESC, m.id DESC
+        )sql");
+        query.bind(1, userId);
+        const auto result = rows(query, [](Statement& row, json_object* entry) {
+            addText(entry, "id", row.string(0));
+            addText(entry, "sender_name", row.string(1));
+            addText(entry, "post_title", row.string(2));
+            addText(entry, "content", row.string(3));
+            addText(entry, "created_at", row.string(4));
+        });
+        send(response, 200, result.get());
+    }));
 }

@@ -22,12 +22,8 @@ private:
     bool current(const httplib::Request& request, httplib::Response& response,
                  bool administratorOnly, bool includeAccount, sqlite3_int64* userId = nullptr);
 
+    void initializeRecruitment();
     void registerRecruitmentRoutes(httplib::Server& server);
-    void listPosts(sqlite3_int64 userId, httplib::Response& response, bool pendingOnly = false);
-    void createPost(sqlite3_int64 userId, const httplib::Request& request,
-                    httplib::Response& response);
-    void deletePost(sqlite3_int64 userId, const std::string& postId, httplib::Response& response);
-    void reviewPost(const httplib::Request& request, httplib::Response& response);
 
     Database& database_;
     std::mutex mutex_;

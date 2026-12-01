@@ -38,18 +38,25 @@ ON CONFLICT(user_id) DO NOTHING;
 
 删除对应的 `account_admins` 记录即可撤销权限。后端在每次访问管理员接口时查询当前授权，因此授权变更对已有会话也生效。未来添加管理路由时，在处理器开头调用 `accounts.requireAdmin(request, response)`，返回 `false` 时直接结束请求。管理员页面可以使用 `GET /api/admin/me` 校验身份。
 
-## 招募 API
+## 招募、个人中心与审核
 
-下列接口均需要 `Authorization: Bearer <token>`。内置赛事为「数学建模（国赛）」。
+以下接口均需要 `Authorization: Bearer <token>`。管理员路径另需管理员授权。内置赛事为「数学建模（国赛）」。
 
 | 方法与路径 | 行为 |
 | --- | --- |
-| `GET /api/recruitment/posts` | 返回 `{"posts":[...],"competitions":[...]}`，包括所有审核通过的帖子和当前账户自己的帖子。每条记录的 `mine` 字段标记是否属于当前账户。 |
-| `POST /api/recruitment/posts` | 接收 `type`（`team` 找队伍，`member` 找队员）、`competition`、`title`、`introduction`、`expectation` 和布尔值 `contactAllowed`。返回 `201`、帖子 ID 和 `pending` 状态。 |
-| `DELETE /api/recruitment/posts/{id}` | 作者删除自己的帖子，成功返回 `204`。 |
-| `GET /api/admin/recruitment/posts` | 管理员查询所有待审核帖子。 |
-| `PATCH /api/admin/recruitment/posts/{id}` | 管理员提交 `{"status":"approved"}` 或 `{"status":"rejected"}`，成功返回 `204`。 |
+| `GET /api/me`、`PATCH /api/me` | 查询账户资料，或提交 `nickname` 和 `bio`。 |
+| `GET /api/competitions` | 查询可发布的赛事，每项含 `id` 和 `name`。 |
+| `GET /api/me/posts` | 查询当前账户的全部发布记录及状态。 |
+| `GET /api/posts?competition_id=1` | 浏览指定赛事审核通过的帖子。 |
+| `POST /api/posts` | 提交 `competition_id`、`type`（`team` 找队伍、`member` 找队员）、`title`、`introduction`、`expectation` 和布尔值 `contact_allowed`。 |
+| `PATCH /api/me/posts/{id}` | 作者修改被打回的帖子并重新送审，提交同样的招募内容字段。赛事保持原值。 |
+| `POST /api/me/posts/{id}/withdraw`、`DELETE /api/me/posts/{id}` | 作者撤回或删除帖子，释放赛事并保留状态记录。 |
+| `POST /api/competition-requests` | 通过 `{"name":"赛事名称"}` 提交自定义赛事申请。 |
+| `GET /api/me/competition-requests`、`GET /api/me/contacts` | 查询自己的赛事申请和收到的站内联系。 |
+| `POST /api/posts/{id}/contacts` | 用 `{"content":"联系内容"}` 联系一条已通过审核且开启联系的他人帖子。 |
+| `GET /api/admin/posts`、`GET /api/admin/competition-requests` | 查询两类待审核记录。 |
+| `PATCH /api/admin/posts/{id}`、`PATCH /api/admin/competition-requests/{id}` | 提交 `{"status":"approved"}` 或 `{"status":"rejected"}`。 |
 
-自定义赛事和招募帖使用同一次提交。管理员审核时可看到同一条提交中的赛事名称和帖子内容，批准后帖子公开，自定义赛事加入赛事列表。驳回的提交不会新增赛事。
+待审核、已通过和已打回的帖子均占用赛事。同一账户重复提交同一赛事返回 `409 competition_occupied`。自定义赛事由管理员单独审核，批准后才能用于发布。
 
-浏览器中旧的本地招募记录没有账户归属，仍保留在浏览器中。后端招募列表从新提交的记录开始。
+首次启动新版时自动迁移招募数据。同一账户在同一赛事有多条旧帖时，优先保留最新已通过的一条，其次保留最新一条，其余标为已撤回。未审核的旧自定义赛事会进入赛事申请队列。旧浏览器里的本地资料、招募及联系记录仍在原浏览器中，服务端资料按登录账户保存。
